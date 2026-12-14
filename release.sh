@@ -135,16 +135,31 @@ verify() {
     log "all wheels tagged $MANYLINUX"
 
     require_env "$AW_ENV" "twine"
-    "$AW_ENV/bin/python" -m twine check "$DIST"/*
+    "$AW_ENV/bin/python" -m twine check "$DIST"/outsemble-"$v"*
 }
 
 smoke() {
-    local v="$1" py whl
+    local v="$1" py whl env
     py="$PYENV_ROOT/buildpy${SMOKE_VERSION//./}/bin/python"
     whl="$(find "$DIST" -name "outsemble-$v-cp${SMOKE_VERSION//./}-*.whl" \
         -print -quit)"
     [ -n "$whl" ] || fail "no cp${SMOKE_VERSION//./} wheel to smoke test"
     [ -n "${SKIP_SMOKE:-}" ] && { log "smoke test skipped"; return; }
+
+    env="$PYENV_ROOT/buildpy${SMOKE_VERSION//./}"
+    log "smoke test: building a wheel from the sdist"
+    rm -rf "$WORK/sdist"
+    mkdir -p "$WORK/sdist"
+    tar xzf "$DIST/outsemble-$v.tar.gz" -C "$WORK/sdist"
+    ( cd "$WORK/sdist" && \
+      PATH="$env/bin:$PATH" \
+      CC="$env/bin/x86_64-conda-linux-gnu-gcc" \
+      CXX="$env/bin/x86_64-conda-linux-gnu-g++" \
+      OUTSEMBLE_PYENV="$env" \
+      "$py" -m pip wheel "./outsemble-$v" --no-deps \
+          --no-build-isolation -w "$WORK/sdist/out" >/dev/null )
+    find "$WORK/sdist/out" -name 'outsemble-*.whl' | grep -q . \
+        || fail "sdist did not produce a wheel"
 
     log "smoke test: install $(basename "$whl") in a clean venv"
     rm -rf "$WORK/smoke"
