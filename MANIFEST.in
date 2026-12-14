@@ -4,3 +4,12 @@ include outsemble/_outrider/NOTICE
 include LICENSE
 include NOTICE
 include README.md
+
+# Development-only trees stay in the source repository; the sdist ships just
+# what is needed to build and install the package.
+prune tests
+prune bench
+prune notes
+prune results
+prune archive
+global-exclude __pycache__ *.py[cod] *.so
