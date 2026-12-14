@@ -47,7 +47,8 @@ def _common(p):
     p.add_argument("--html-output", default=None, metavar="FILE",
                    help="HTML report path (default: <outdir>/<prefix>_report.html)")
     p.add_argument("--report-top", type=int, default=None, metavar="N",
-                   help="initially render N genes in the HTML report (default: 200)")
+                   help="initially render N event rows in the HTML report "
+                        "(default: 200)")
     p.add_argument("--quiet", action="store_true", help="less logging")
 
 
@@ -118,7 +119,13 @@ def _build_parser():
                    help="output HTML (default: outsemble_report.html)")
     p.add_argument("--title", default=None, help="report title")
     p.add_argument("--top", type=int, default=200, metavar="N",
-                   help="initially render N genes (default: 200, 0=all)")
+                   help="initially render N event rows (default: 200, 0=all)")
+    p.add_argument("--max-events", type=int, default=0, metavar="N",
+                   help="write at most N events (default: 0 = all)")
+    p.add_argument("-T", "--threshold", metavar="KEY=VALUE",
+                   action="append", default=None,
+                   help="per-method significance threshold, e.g. "
+                        "-T outrider=0.01 -T axo=-3 (repeatable)")
     p.add_argument("--quiet", action="store_true", help="less logging")
 
     sub.add_parser("info", help="show versions and whether OUTRIDER is available")
@@ -330,14 +337,24 @@ def _run_report(args):
         output = "outsemble_report.html"
     if args.top < 0:
         raise UsageError("--top must be >= 0")
+    if args.max_events < 0:
+        raise UsageError("--max-events must be >= 0")
+    thresholds = {}
+    for item in (args.threshold or []):
+        if "=" not in item:
+            raise UsageError("--threshold expects KEY=VALUE, got %r"
+                             % (item,))
+        key, value = item.split("=", 1)
+        thresholds[key.strip()] = value.strip()
     try:
         info = build_report(args.paths, output, title=args.title,
-                            top=args.top)
+                            top=args.top, max_events=args.max_events,
+                            thresholds=thresholds or None)
     except (OSError, ValueError) as exc:
         raise UsageError(str(exc)) from exc
     if not args.quiet:
-        print("report: %s (%d genes, %d columns, %d files)"
-              % (info["output"], info["genes"], info["columns"],
+        print("report: %s (%d events, %d columns, %d files)"
+              % (info["output"], info["events"], info["columns"],
                  info["files"]))
     return 0
 

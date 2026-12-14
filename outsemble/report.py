@@ -2,9 +2,17 @@
 
 The report scans one or more result directories, finds the primary score file
 of every method/run (OUTRIDER ``padj``, OUTSINGLE ``p``, AXO ``score``), and
-renders a single gene-by-column table.  Each column is one method in one run,
-so several parameter settings can be compared side by side without a server
-or any external JavaScript dependency.
+renders a single event-by-column table.  Each **row is one (sample, gene)
+pair** -- the unit every method actually scores -- and each column is one
+method in one run, so several parameter settings can be compared side by side
+without a server or any external JavaScript dependency.
+
+A pair enters the table when at least one method calls it significant.  Every
+method then contributes its score for that same pair, so a row can be read
+across columns and the agreement between methods is immediately visible.  The
+``consensus`` column counts how many methods call the pair significant and
+reports their mean rank.  When nothing passes any threshold the table is empty
+but the report is still written, with one column per ``(run, method)``.
 """
 from __future__ import annotations
 
@@ -20,7 +28,10 @@ import numpy as np
 import pandas as pd
 from scipy.stats import rankdata
 
-from . import __version__
+if __package__:
+    from . import __version__
+else:  # allow running the module as a standalone script
+    __version__ = "unknown"
 
 METHOD_ORDER = {"outrider": 0, "outsingle": 1, "axo": 2}
 METHOD_LABEL = {"outrider": "OUTRIDER", "outsingle": "OUTSINGLE",
@@ -54,12 +65,92 @@ METRICS: Dict[Tuple[str, str], Dict[str, Any]] = {
     },
 }
 
+_METRIC_SIG_BASE = {
+    "padj": "padj", "pvalue": "p", "zscore": "|z|",
+    "p": "p", "z": "|z|", "axo": "score",
+}
+_SIG_OP_TEXT = {"lt": "<", "le": "<=", "abs_ge": ">="}
+
+
+def _format_sig_label(metric, sig_op, threshold):
+    """Rebuild the significance label from the current threshold."""
+    base = _METRIC_SIG_BASE.get(metric, metric)
+    return "%s%s%g" % (base, _SIG_OP_TEXT.get(sig_op, "?"), threshold)
+
+
+def _parse_thresholds(spec):
+    """Normalize a per-method (or per-metric) threshold override.
+
+    Accepts a mapping (or iterable of pairs) whose key is a method name
+    (``"outrider"``), a ``"method.metric"`` string or a ``(method, metric)``
+    tuple, and whose value is a number.  Returns ``{(method, metric): float}``
+    with ``metric=None`` for a method-wide override.
+    """
+    if not spec:
+        return {}
+    items = spec.items() if hasattr(spec, "items") else spec
+    out = {}
+    for key, value in items:
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "threshold for %r is not a number: %r" % (key, value))
+        if isinstance(key, (tuple, list)):
+            if len(key) == 1:
+                out[(str(key[0]).strip().lower(), None)] = value
+            elif len(key) == 2:
+                out[(str(key[0]).strip().lower(),
+                     str(key[1]).strip().lower())] = value
+            else:
+                raise ValueError("bad threshold key: %r" % (key,))
+            continue
+        name = str(key).strip().lower()
+        if "." in name:
+            method, metric = name.split(".", 1)
+            out[(method, metric)] = value
+        else:
+            out[(name, None)] = value
+    return out
+
+
+def _meta_with_thresholds(meta, method, metric, overrides):
+    """Return ``meta`` carrying an overridden threshold, else ``meta`` as-is.
+
+    The returned mapping is a copy, so the shared ``METRICS`` table is never
+    modified.
+    """
+    value = overrides.get((method, metric))
+    if value is None:
+        value = overrides.get((method, None))
+    if value is None:
+        return meta
+    meta = dict(meta)
+    meta["threshold"] = value
+    meta["sig_label"] = _format_sig_label(metric, meta["sig_op"], value)
+    return meta
+
+
 _RESULT_RE = re.compile(
     r"^(?P<prefix>.+)_(?P<method>outrider|outsingle|axo)"
     r"(?:_(?P<metric>padj|pvalue|zscore|normcounts|z|p))?"
     r"\.(?:tsv|txt|csv)(?:\.gz)?$",
     re.IGNORECASE,
 )
+
+# OUTSINGLE does not depend on the OUTRIDER encoding dimension ``q``, so a
+# multi-q driver writes an identical copy under every q
+# (``<name>_q22_outsingle_p``, ``<name>_q37_outsingle_p`` ...).  Collapsing the
+# trailing ``_q<q>`` for OUTSINGLE keeps it to a single column and counts it
+# once in the consensus, instead of once per q.
+_Q_SUFFIX_RE = re.compile(r"_q\d+$")
+
+
+def _column_prefix(item: Dict[str, Any]) -> str:
+    """Prefix used as the grouping key of a result column."""
+    if item["method"] == "outsingle":
+        return _Q_SUFFIX_RE.sub("", item["prefix"])
+    return item["prefix"]
 
 
 def _candidate_files(paths: Sequence[str]) -> List[str]:
@@ -101,22 +192,33 @@ def _parse_result_file(path: str) -> Dict[str, Any] | None:
     }
 
 
-def discover_results(paths: Sequence[str]) -> List[Dict[str, Any]]:
-    """Find the primary score file for every method/run under ``paths``."""
+def discover_results(paths: Sequence[str],
+                     thresholds=None) -> List[Dict[str, Any]]:
+    """Find the primary score file for every method/run under ``paths``.
+
+    ``thresholds`` optionally overrides each method's significance rule; see
+    :func:`_parse_thresholds` for the accepted forms.
+    """
+    overrides = _parse_thresholds(thresholds)
     parsed = []
     for path in _candidate_files(paths):
         item = _parse_result_file(path)
         if item is not None:
+            item["meta"] = _meta_with_thresholds(
+                item["meta"], item["method"], item["metric"], overrides)
             parsed.append(item)
     if not parsed:
         raise ValueError(
             "no outsemble result files found (expected *_[method]_[metric].tsv.gz)")
 
     # One column per prefix/method/directory.  Prefer padj over pvalue/zscore,
-    # and p over z; this keeps the report to one ranking per method.
+    # and p over z; this keeps the report to one ranking per method.  OUTSINGLE
+    # is keyed on its q-collapsed prefix so the copies written per q merge into
+    # a single column.
     grouped: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     for item in parsed:
-        key = (item["prefix"], item["method"], os.path.dirname(item["path"]))
+        key = (_column_prefix(item), item["method"],
+               os.path.dirname(item["path"]))
         old = grouped.get(key)
         if old is None or item["meta"]["priority"] < old["meta"]["priority"]:
             grouped[key] = item
@@ -127,7 +229,7 @@ def discover_results(paths: Sequence[str]) -> List[Dict[str, Any]]:
     # several directories.
     run_dirs = {}
     for group in groups:
-        run_dirs.setdefault(group["prefix"], set()).add(
+        run_dirs.setdefault(_column_prefix(group), set()).add(
             os.path.dirname(group["path"]))
     labels = {}
     used = Counter()
@@ -143,7 +245,7 @@ def discover_results(paths: Sequence[str]) -> List[Dict[str, Any]]:
                 label = "%s (%d)" % (base, used[base])
             labels[(prefix, directory)] = label
     for group in groups:
-        group["run"] = labels[(group["prefix"],
+        group["run"] = labels[(_column_prefix(group),
                                 os.path.dirname(group["path"]))]
 
     groups.sort(key=lambda g: (g["run"], METHOD_ORDER[g["method"]],
@@ -152,6 +254,7 @@ def discover_results(paths: Sequence[str]) -> List[Dict[str, Any]]:
 
 
 def _read_matrix(path: str):
+    """Read a genes x samples TSV into ``(genes, samples, matrix)``."""
     df = pd.read_csv(path, sep="\t", index_col=0)
     if df.index.has_duplicates:
         dup = df.index[df.index.duplicated()][0]
@@ -162,36 +265,35 @@ def _read_matrix(path: str):
     return [str(g) for g in df.index], [str(s) for s in df.columns], arr
 
 
-def _aggregate(arr, samples, meta):
-    n_genes = arr.shape[0]
-    direction = meta["direction"]
-    score = np.abs(arr) if direction == "desc_abs" else arr
-    if direction == "asc":
-        score = np.where(np.isfinite(score), score, np.inf)
-        best = np.argmin(score, axis=1)
-    else:
-        score = np.where(np.isfinite(score), score, -np.inf)
-        best = np.argmax(score, axis=1)
-    row = np.arange(n_genes)
-    values = arr[row, best]
-    valid = np.isfinite(score[row, best])
-    values = np.where(valid, values, np.nan)
-    best_samples = [samples[int(best[i])] if valid[i] else None
-                    for i in range(n_genes)]
-
+def _sig_mask(arr: np.ndarray, meta: Dict[str, Any]) -> np.ndarray:
+    """Boolean mask of cells that pass the method's significance rule."""
     if meta["sig_op"] == "lt":
-        n_sig = np.sum(arr < meta["threshold"], axis=1)
-    elif meta["sig_op"] == "le":
-        n_sig = np.sum(arr <= meta["threshold"], axis=1)
-    else:
-        n_sig = np.sum(np.abs(arr) >= meta["threshold"], axis=1)
+        return arr < meta["threshold"]
+    if meta["sig_op"] == "le":
+        return arr <= meta["threshold"]
+    return np.abs(arr) >= meta["threshold"]
 
-    ranks = np.full(n_genes, np.nan)
-    ok = np.isfinite(values)
-    if ok.any():
-        key = values[ok] if direction == "asc" else -np.abs(values[ok])
-        ranks[ok] = rankdata(key, method="average")
-    return values, ranks, best_samples, n_sig
+
+def _rank_within(values: np.ndarray, direction: str) -> np.ndarray:
+    """Ranks of a 1-D score vector, 1 = strongest outlier."""
+    if values.size == 0:
+        return np.empty(0, dtype=np.float64)
+    key = values if direction == "asc" else -np.abs(values)
+    return rankdata(key, method="average")
+
+
+def _rank_within_sample(arr: np.ndarray, direction: str) -> np.ndarray:
+    """Per-sample ranks of a genes x samples score matrix.
+
+    Each column (sample) is ranked independently across *all* genes in that
+    sample, so rank 1 is the strongest outlier of that sample.  The result has
+    the same shape as ``arr`` and uses the same direction convention as
+    :func:`_rank_within`.
+    """
+    if arr.size == 0:
+        return np.empty(arr.shape, dtype=np.float64)
+    key = arr if direction == "asc" else -np.abs(arr)
+    return rankdata(key, axis=0, method="average")
 
 
 def _none(value):
@@ -202,114 +304,192 @@ def _none_int(value):
     return None if value is None or not np.isfinite(value) else int(round(value))
 
 
-def _build_columns(groups):
-    raw_columns = []
+def _build_event_table(groups, max_events=0):
+    """Build one row per significant (sample, gene) pair.
+
+    Pass 1 locates the significant cells of every method/run and collects the
+    union of those (sample, gene) pairs -- the row set.  Pass 2 re-reads each
+    file and gathers every method's score for those same pairs, so a row is
+    directly comparable across columns.  Cells that no method flags keep their
+    score but no rank.
+    """
+    event_index: Dict[Tuple[str, str], int] = {}
+    events: List[Tuple[str, str]] = []
+    scans = []
     for group in groups:
         genes, samples, arr = _read_matrix(group["path"])
-        values, ranks, best_samples, n_sig = _aggregate(
-            arr, samples, group["meta"])
-        raw_columns.append({
-            "run": group["run"],
-            "method": group["method"],
-            "metric": group["metric"],
-            "meta": group["meta"],
-            "file": group["path"],
-            "genes": genes,
-            "samples": samples,
-            "values": values,
-            "ranks": ranks,
-            "best_samples": best_samples,
-            "n_sig": n_sig,
-        })
+        mask = _sig_mask(arr, group["meta"])
+        rows, cols = np.nonzero(mask)
+        local: Dict[Tuple[str, str], Tuple[float, float, float]] = {}
+        if rows.size:
+            values = arr[rows, cols]
+            ranks = _rank_within(values, group["meta"]["direction"])
+            sample_ranks = _rank_within_sample(arr, group["meta"]["direction"])
+            for k in range(rows.size):
+                row, col = int(rows[k]), int(cols[k])
+                key = (genes[row], samples[col])
+                local[key] = (float(values[k]), float(ranks[k]),
+                              float(sample_ranks[row, col]))
+                if key not in event_index:
+                    event_index[key] = len(events)
+                    events.append(key)
+            del sample_ranks
+        scans.append({"group": group, "local": local, "n_sig": int(rows.size)})
+        del arr, mask
 
-    # Union of genes in the order they first appear.  This keeps reports from
-    # different runs comparable even if one run filtered a few genes.
-    gene_index: Dict[str, int] = {}
-    genes: List[str] = []
-    for col in raw_columns:
-        for gene in col["genes"]:
-            if gene not in gene_index:
-                gene_index[gene] = len(genes)
-                genes.append(gene)
-    n_genes = len(genes)
+    n_events = len(events)
 
+    # Stable output indices for genes and samples actually used by the events.
+    gene_order: Dict[str, int] = {}
+    gene_list: List[str] = []
+    sample_order: Dict[str, int] = {}
+    sample_list: List[str] = []
+    for gene, sample in events:
+        if gene not in gene_order:
+            gene_order[gene] = len(gene_list)
+            gene_list.append(gene)
+        if sample not in sample_order:
+            sample_order[sample] = len(sample_list)
+            sample_list.append(sample)
+
+    all_keys = list(event_index.items())  # [(key, row_index), ...]
     columns = []
-    for index, col in enumerate(raw_columns):
-        values = [None] * n_genes
-        ranks = [None] * n_genes
-        best_samples = [None] * n_genes
-        n_sig = [None] * n_genes
-        for local, gene in enumerate(col["genes"]):
-            global_index = gene_index[gene]
-            values[global_index] = _none(col["values"][local])
-            ranks[global_index] = _none_int(col["ranks"][local])
-            best_samples[global_index] = col["best_samples"][local]
-            n_sig[global_index] = int(col["n_sig"][local])
-        finite_ranks = [r for r in ranks if r is not None]
+    for index, scan in enumerate(scans):
+        group = scan["group"]
+        genes, samples, arr = _read_matrix(group["path"])
+        gene_pos = {g: i for i, g in enumerate(genes)}
+        sample_pos = {s: j for j, s in enumerate(samples)}
+
+        row_pos = np.fromiter(
+            (gene_pos.get(key[0], -1) for key, _ in all_keys),
+            dtype=np.int64, count=n_events)
+        col_pos = np.fromiter(
+            (sample_pos.get(key[1], -1) for key, _ in all_keys),
+            dtype=np.int64, count=n_events)
+        present = (row_pos >= 0) & (col_pos >= 0)
+        picked = np.full(n_events, np.nan, dtype=np.float64)
+        if present.any():
+            picked[present] = arr[row_pos[present], col_pos[present]]
+
+        values = [_none(v) for v in picked.tolist()]
+        ranks: List[float | None] = [None] * n_events
+        sample_ranks: List[float | None] = [None] * n_events
+        flags = [False] * n_events
+        for key, row in all_keys:
+            hit = scan["local"].get(key)
+            if hit is not None:
+                ranks[row] = hit[1]
+                sample_ranks[row] = hit[2]
+                flags[row] = True
+                if np.isfinite(hit[0]):
+                    values[row] = hit[0]
+
         columns.append({
             "id": "c%d" % index,
-            "run": col["run"],
-            "method": col["method"],
-            "method_label": METHOD_LABEL[col["method"]],
-            "metric": col["metric"],
-            "label": "%s · %s" % (col["run"], METHOD_LABEL[col["method"]]),
-            "direction": col["meta"]["direction"],
-            "fmt": col["meta"]["fmt"],
-            "sig_label": col["meta"]["sig_label"],
-            "threshold": col["meta"]["threshold"],
-            "file": col["file"],
-            "n_genes": len(finite_ranks),
-            "n_samples": len(col["samples"]),
-            "max_rank": int(round(max(finite_ranks))) if finite_ranks else 0,
+            "run": group["run"],
+            "method": group["method"],
+            "method_label": METHOD_LABEL[group["method"]],
+            "metric": group["metric"],
+            "label": "%s · %s" % (group["run"], METHOD_LABEL[group["method"]]),
+            "direction": group["meta"]["direction"],
+            "fmt": group["meta"]["fmt"],
+            "sig_label": group["meta"]["sig_label"],
+            "threshold": group["meta"]["threshold"],
+            "file": group["path"],
+            "n_events": scan["n_sig"],
+            "max_rank": scan["n_sig"],
+            "max_sample_rank": len(genes),
+            "n_genes": len(genes),
+            "n_samples": len(samples),
             "values": values,
             "ranks": ranks,
-            "samples": best_samples,
-            "n_sig": n_sig,
+            "sample_ranks": sample_ranks,
+            "flags": flags,
         })
+        del arr
+
+    # consensus: how many methods flag the pair, and their mean rank.
+    n_columns = len(columns)
+    n_flag = [0] * n_events
+    rank_sum = [0.0] * n_events
+    rank_cnt = [0] * n_events
+    srank_sum = [0.0] * n_events
+    srank_cnt = [0] * n_events
+    for col in columns:
+        ranks = col["ranks"]
+        sample_ranks = col["sample_ranks"]
+        for i in range(n_events):
+            rank = ranks[i]
+            if rank is not None:
+                n_flag[i] += 1
+                rank_sum[i] += rank
+                rank_cnt[i] += 1
+            srank = sample_ranks[i]
+            if srank is not None:
+                srank_sum[i] += srank
+                srank_cnt[i] += 1
+    mean_rank = [(rank_sum[i] / rank_cnt[i]) if rank_cnt[i] else None
+                 for i in range(n_events)]
+    mean_sample_rank = [(srank_sum[i] / srank_cnt[i]) if srank_cnt[i] else None
+                        for i in range(n_events)]
 
     consensus = None
-    if len(columns) > 1:
-        sums = np.zeros(n_genes, dtype=np.float64)
-        counts = np.zeros(n_genes, dtype=np.int64)
-        for col in columns:
-            for i, rank in enumerate(col["ranks"]):
-                if rank is not None:
-                    sums[i] += rank
-                    counts[i] += 1
-        values = [float(sums[i] / counts[i]) if counts[i] else None
-                  for i in range(n_genes)]
-        ranks = [None] * n_genes
-        ok = [i for i, value in enumerate(values) if value is not None]
-        if ok:
-            ranked = rankdata([values[i] for i in ok], method="average")
-            for i, rank in zip(ok, ranked):
-                ranks[i] = int(round(rank))
-        finite_ranks = [r for r in ranks if r is not None]
+    if n_columns > 1:
         consensus = {
             "id": "consensus",
             "run": "all",
             "method": "consensus",
             "method_label": METHOD_LABEL["consensus"],
-            "metric": "mean rank",
-            "label": "consensus · mean rank",
-            "direction": "asc",
+            "metric": "agreement",
+            "label": "consensus · agreement",
             "fmt": "fixed1",
-            "sig_label": "mean of available ranks",
-            "threshold": None,
-            "file": None,
-            "n_genes": len(finite_ranks),
-            "n_samples": 0,
-            "max_rank": int(round(max(finite_ranks))) if finite_ranks else 0,
-            "values": values,
-            "ranks": ranks,
-            "samples": [None] * n_genes,
-            "n_sig": [None] * n_genes,
+            "sig_label": "methods flagging the pair",
+            "n_columns": n_columns,
+            "n_flag": n_flag,
+            "mean_rank": mean_rank,
+            "mean_sample_rank": mean_sample_rank,
             "derived": True,
         }
-    return genes, columns, consensus
+
+    # Optional cap on the number of rows, strongest first (agreement, then
+    # mean rank).  0 keeps every significant pair.
+    keep = list(range(n_events))
+    if max_events > 0 and n_events > max_events:
+        order = sorted(
+            range(n_events),
+            key=lambda i: (-n_flag[i],
+                           mean_rank[i] if mean_rank[i] is not None else np.inf,
+                           i))
+        keep = sorted(order[:max_events])
+        events = [events[i] for i in keep]
+        for col in columns:
+            col["values"] = [col["values"][i] for i in keep]
+            col["ranks"] = [col["ranks"][i] for i in keep]
+            col["sample_ranks"] = [col["sample_ranks"][i] for i in keep]
+            col["flags"] = [col["flags"][i] for i in keep]
+        if consensus is not None:
+            consensus["n_flag"] = [n_flag[i] for i in keep]
+            consensus["mean_rank"] = [mean_rank[i] for i in keep]
+            consensus["mean_sample_rank"] = [mean_sample_rank[i] for i in keep]
+        n_events = len(keep)
+
+    used_genes: Dict[str, int] = {}
+    used_samples: Dict[str, int] = {}
+    out_events = []
+    for gene, sample in events:
+        if gene not in used_genes:
+            used_genes[gene] = len(used_genes)
+        if sample not in used_samples:
+            used_samples[sample] = len(used_samples)
+        out_events.append({"g": used_genes[gene], "s": used_samples[sample]})
+
+    genes_out = list(used_genes.keys())
+    samples_out = list(used_samples.keys())
+    return genes_out, samples_out, out_events, columns, consensus
 
 
-def build_report(paths, output, title=None, top=200):
+def build_report(paths, output, title=None, top=200, max_events=0,
+                 thresholds=None):
     """Build a self-contained interactive HTML report.
 
     Parameters
@@ -321,21 +501,32 @@ def build_report(paths, output, title=None, top=200):
     title : str, optional
         Report title.
     top : int
-        Initially rendered number of genes; ``0`` means all.
+        Initially rendered number of event rows; ``0`` means all.
+    max_events : int
+        Upper bound on the number of significant pairs written into the page;
+        ``0`` (default) keeps every pair flagged by at least one method.
+    thresholds : mapping, optional
+        Per-method significance threshold, overriding the built-in default.
+        Keys are a method name (``"outrider"``, ``"outsingle"``, ``"axo"``),
+        a ``"method.metric"`` string, or a ``(method, metric)`` tuple; values
+        are numbers.  A method-wide key applies to that method's primary
+        metric.  The signature label shown in the report is rebuilt to match.
 
     Returns
     -------
-    dict with ``output``, ``genes``, ``columns``, ``files`` and ``title``.
+    dict with ``output``, ``events``, ``genes``, ``columns``, ``files`` and
+    ``title``.
     """
     if isinstance(paths, (str, os.PathLike)):
         paths = [str(paths)]
     if int(top or 0) < 0:
         raise ValueError("top must be >= 0")
+    if int(max_events or 0) < 0:
+        raise ValueError("max_events must be >= 0")
     paths = [str(p) for p in paths]
-    groups = discover_results(paths)
-    genes, columns, consensus = _build_columns(groups)
-    if not genes:
-        raise ValueError("no genes found in result files")
+    groups = discover_results(paths, thresholds=thresholds)
+    genes, samples, events, columns, consensus = _build_event_table(
+        groups, max_events=int(max_events or 0))
     title = title or "outsemble report"
     top = int(top or 0)
     files = [{
@@ -343,14 +534,17 @@ def build_report(paths, output, title=None, top=200):
         "path": col["file"],
         "method": col["method"],
         "metric": col["metric"],
-        "genes": col["n_genes"],
+        "genes": 0,
         "samples": col["n_samples"],
+        "events": col["n_events"],
     } for col in columns]
     meta = {
         "title": title,
         "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
         "outsemble_version": __version__,
+        "n_events": len(events),
         "n_genes": len(genes),
+        "n_samples": len(samples),
         "n_columns": len(columns) + (1 if consensus else 0),
         "n_files": len(files),
         "top": top,
@@ -358,6 +552,8 @@ def build_report(paths, output, title=None, top=200):
     data = {
         "meta": meta,
         "genes": genes,
+        "samples": samples,
+        "events": events,
         "columns": columns,
         "consensus": consensus,
         "files": files,
@@ -377,6 +573,7 @@ def build_report(paths, output, title=None, top=200):
         fh.write(page)
     return {
         "output": output,
+        "events": len(events),
         "genes": len(genes),
         "columns": meta["n_columns"],
         "files": len(files),
@@ -455,16 +652,26 @@ thead th {
   vertical-align: top; font-size: 11px; font-weight: 600;
   border-bottom: 1px solid #cbd5e1;
 }
-thead th[data-col] { cursor: pointer; min-width: 138px; }
+thead th[data-col] { cursor: pointer; min-width: 168px; }
 thead th[data-col]:hover { background: #e2e8f0; }
 thead th.sorted { box-shadow: inset 0 -3px 0 var(--accent); }
-th.gene-head, td.gene {
+th.k1, td.k1 {
   position: sticky; left: 0; z-index: 8; background: var(--panel);
-  min-width: 170px; max-width: 300px; overflow: hidden; text-overflow: ellipsis;
+  width: 158px; min-width: 158px; max-width: 158px;
+  overflow: hidden; text-overflow: ellipsis;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
 }
-thead th.gene-head { z-index: 12; background: #f1f5f9; }
-td.gene { font-weight: 600; font-family: ui-monospace, SFMono-Regular,
-  Menlo, Consolas, monospace; font-size: 12px; }
+th.k2, td.k2 {
+  position: sticky; left: 158px; z-index: 8; background: var(--panel);
+  width: 138px; min-width: 138px; max-width: 138px;
+  overflow: hidden; text-overflow: ellipsis;
+  box-shadow: 3px 0 0 -1px var(--line);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+thead th.k1, thead th.k2 { z-index: 12; background: #f1f5f9; }
+td.k1 { font-weight: 600; }
 .run { color: var(--muted); font-size: 10px; font-weight: 500;
   margin-bottom: 3px; overflow: hidden; text-overflow: ellipsis; }
 .method { display: flex; align-items: center; gap: 5px; }
@@ -478,9 +685,15 @@ td.gene { font-weight: 600; font-family: ui-monospace, SFMono-Regular,
 .badge.outsingle { background: #dbeafe; color: #1e40af; }
 .badge.axo { background: #ede9fe; color: #5b21b6; }
 .badge.consensus { background: #e2e8f0; color: #334155; }
-td.score { font-variant-numeric: tabular-nums; min-width: 138px; }
-.rank { font-size: 10px; color: #64748b; margin-right: 6px; }
+td.score { font-variant-numeric: tabular-nums; min-width: 168px; }
+td.score.dim .val { color: var(--muted); font-weight: 400; }
+.rank, .srank { font-size: 10px; margin-right: 5px; }
+.rank { color: #64748b; }
+.srank { color: #2563eb; }
+.rank.soft, .srank.soft { color: #94a3b8; }
+.rank.strong, .srank.strong { font-weight: 700; }
 .val { font-weight: 600; }
+.agree { font-weight: 700; }
 tr.gene-row { cursor: pointer; }
 tr.gene-row:hover td { filter: brightness(.985); }
 tr.gene-row.selected td { box-shadow: inset 0 1px 0 var(--accent),
@@ -515,15 +728,21 @@ tr.gene-row.selected td { box-shadow: inset 0 1px 0 var(--accent),
   </div>
   <div class="sub" id="subtitle"></div>
   <div class="toolbar">
-    <input id="search" type="search" placeholder="Search gene id…" autocomplete="off">
+    <input id="search" type="search" placeholder="Search gene or sample id…" autocomplete="off">
     <label>Show
       <select id="topsel">
-        <option value="50">top 50</option>
-        <option value="100">top 100</option>
-        <option value="200">top 200</option>
-        <option value="500">top 500</option>
-        <option value="1000">top 1000</option>
-        <option value="0">all genes</option>
+        <option value="50">top 50 events</option>
+        <option value="100">top 100 events</option>
+        <option value="200">top 200 events</option>
+        <option value="500">top 500 events</option>
+        <option value="1000">top 1000 events</option>
+        <option value="0">all events</option>
+      </select>
+    </label>
+    <label title="Which rank drives sorting and cell shading">Rank
+      <select id="rankmode">
+        <option value="global">global (all significant cells)</option>
+        <option value="sample">within-sample (all genes)</option>
       </select>
     </label>
     <button id="export">Export CSV</button>
@@ -531,10 +750,14 @@ tr.gene-row.selected td { box-shadow: inset 0 1px 0 var(--accent),
     <details class="columns"><summary>Columns</summary><div id="coltoggles"></div></details>
   </div>
   <div class="legend">
-    <b>Lower rank = stronger outlier.</b> Each column is one method/run; the
-    cell shows its best gene-level score (most significant sample for padj/p,
-    most negative for AXO). Click a column header to sort; click a row for
-    details. <b>consensus</b> is the mean available rank.
+    <b>Lower rank = stronger outlier.</b> Each row is one significant
+    (sample, gene) pair; each column is one method/run. A cell shows that
+    method's score and, when the method flags the pair, two ranks:
+    <span class="rank">#N</span> is the global rank among all significant cells
+    of that column, and <span class="srank">s#N</span> is the within-sample
+    rank among all genes of that sample. Click a column header to sort (by the
+    selected rank mode); click a row for details. <b>consensus</b> counts how
+    many methods flag the pair and gives their mean rank.
   </div>
 </header>
 <main>
@@ -564,6 +787,7 @@ tr.gene-row.selected td { box-shadow: inset 0 1px 0 var(--accent),
   ALL.forEach(function (c) { visible[c.id] = true; });
   var sortCol = D.consensus ? "consensus" : (D.columns.length ? D.columns[0].id : null);
   var sortDir = 1;
+  var rankMode = "global";  // "global" or "sample"
   var topN = D.meta.top;
   var query = "";
   var selected = null;
@@ -580,57 +804,105 @@ tr.gene-row.selected td { box-shadow: inset 0 1px 0 var(--accent),
     return ALL.filter(function (c) { return visible[c.id]; });
   }
   function colById(id) { return id && byId[id] ? byId[id] : null; }
+  function geneOf(i) { return D.genes[D.events[i].g]; }
+  function sampleOf(i) { return D.samples[D.events[i].s]; }
   function fmt(value, col) {
     if (value == null || !isFinite(value)) return "—";
-    if (col.fmt === "sci") {
-      var e = value.toExponential(2);
-      return e.replace("e", "e");
-    }
+    if (col.fmt === "sci") return value.toExponential(2);
     if (col.fmt === "fixed1") return value.toFixed(1);
     if (col.fmt === "fixed2") return value.toFixed(2);
     return value.toFixed(3);
   }
+  function rankOf(col, i) {
+    if (rankMode === "sample")
+      return col.sample_ranks ? col.sample_ranks[i] : null;
+    return col.ranks ? col.ranks[i] : null;
+  }
+  function rankMax(col) {
+    return rankMode === "sample" ? (col.max_sample_rank || 1)
+                                 : (col.max_rank || 1);
+  }
   function cellStyle(col, rank) {
     if (rank == null) return "";
-    var max = col.max_rank || 1;
+    var max = rankMax(col);
     var frac = max > 1 ? (rank - 1) / (max - 1) : 0;
     var alpha = 0.035 + 0.30 * (1 - frac);
-    if (col.derived) return "background:rgba(100,116,139," + (alpha * 0.55) + ")";
     return "background:rgba(220,38,38," + alpha + ")";
   }
-  function sampleTitle(col, i) {
+  function cellTitle(col, i) {
     var bits = [];
-    if (col.samples && col.samples[i] != null)
-      bits.push("best sample: " + col.samples[i]);
-    if (col.n_sig && col.n_sig[i] != null)
-      bits.push(col.sig_label + ": " + col.n_sig[i] + " sample(s)");
+    if (col.ranks && col.ranks[i] != null)
+      bits.push("global rank #" + col.ranks[i] + " of " + (col.max_rank || "?"));
+    else bits.push("not significant");
+    if (col.sample_ranks && col.sample_ranks[i] != null)
+      bits.push("within-sample rank s#" + col.sample_ranks[i] + " of " +
+                (col.max_sample_rank || "?"));
+    bits.push(col.sig_label);
     if (col.file) bits.push(col.file);
     return bits.join(" · ");
   }
+  function arrow(id) {
+    return id === sortCol ? (sortDir > 0 ? " ↑" : " ↓") : "";
+  }
   function renderHeader() {
-    var html = '<th class="gene-head">Gene</th>';
+    var html = '<th class="k1" data-col="gene">Gene' + arrow("gene") + '</th>' +
+      '<th class="k2" data-col="sample">Sample' + arrow("sample") + '</th>';
     visibleCols().forEach(function (c) {
+      if (c.derived) {
+        var ds = c.id === sortCol ? " sorted" : "";
+        html += '<th data-col="' + esc(c.id) + '" class="' + ds.trim() + '">' +
+          '<div class="run" title="' + esc(c.run) + '">' + esc(c.run) + '</div>' +
+          '<div class="method"><span class="badge consensus">' +
+          esc(c.method_label) + '</span><span>' + esc(c.metric) + arrow(c.id) +
+          '</span></div><div class="hint">' + esc(c.sig_label) + '</div></th>';
+        return;
+      }
       var sorted = c.id === sortCol ? " sorted" : "";
-      var arrow = c.id === sortCol ? (sortDir > 0 ? " ↑" : " ↓") : "";
       html += '<th data-col="' + esc(c.id) + '" class="' + sorted.trim() + '">' +
         '<div class="run" title="' + esc(c.run) + '">' + esc(c.run) + '</div>' +
         '<div class="method"><span class="badge ' + esc(c.method) + '">' +
-        esc(c.method_label) + '</span><span>' + esc(c.metric) + arrow + '</span></div>' +
-        '<div class="hint">' + esc(c.sig_label) + '</div></th>';
+        esc(c.method_label) + '</span><span>' + esc(c.metric) + arrow(c.id) +
+        '</span></div>' +
+        '<div class="hint">' + esc(c.sig_label) + ' · ' + c.n_events +
+        ' events</div></th>';
     });
     document.getElementById("head-row").innerHTML = html;
   }
   function sortIndices() {
-    var idx = D.genes.map(function (_, i) { return i; });
+    var idx = D.events.map(function (_, i) { return i; });
     if (query) {
       idx = idx.filter(function (i) {
-        return D.genes[i].toLowerCase().indexOf(query) !== -1;
+        return geneOf(i).toLowerCase().indexOf(query) !== -1 ||
+               sampleOf(i).toLowerCase().indexOf(query) !== -1;
       });
+    }
+    if (sortCol === "gene" || sortCol === "sample") {
+      idx.sort(function (a, b) {
+        var ka = sortCol === "gene" ? geneOf(a) : sampleOf(a);
+        var kb = sortCol === "gene" ? geneOf(b) : sampleOf(b);
+        if (ka === kb) return a - b;
+        return (ka < kb ? -1 : 1) * sortDir;
+      });
+      return idx;
+    }
+    if (sortCol === "consensus") {
+      var C = D.consensus;
+      var mrs = rankMode === "sample" ? C.mean_sample_rank : C.mean_rank;
+      idx.sort(function (a, b) {
+        var fa = C.n_flag[a], fb = C.n_flag[b];
+        if (fa !== fb) return (fb - fa) * sortDir;
+        var ma = mrs ? mrs[a] : null, mb = mrs ? mrs[b] : null;
+        ma = ma == null ? Infinity : ma;
+        mb = mb == null ? Infinity : mb;
+        if (ma !== mb) return (ma - mb) * sortDir;
+        return a - b;
+      });
+      return idx;
     }
     var col = colById(sortCol);
     if (!col) return idx;
     idx.sort(function (a, b) {
-      var ra = col.ranks[a], rb = col.ranks[b];
+      var ra = rankOf(col, a), rb = rankOf(col, b);
       if (ra == null && rb == null) return a - b;
       if (ra == null) return 1;
       if (rb == null) return -1;
@@ -645,22 +917,49 @@ tr.gene-row.selected td { box-shadow: inset 0 1px 0 var(--accent),
     var cols = visibleCols();
     var html = shown.map(function (i) {
       var cells = cols.map(function (c) {
-        var rank = c.ranks[i], value = c.values[i];
-        var title = sampleTitle(c, i);
-        return '<td class="score" style="' + cellStyle(c, rank) + '" ' +
-          'title="' + esc(title) + '">' +
-          '<span class="rank">' + (rank == null ? "—" : "#" + rank) + '</span>' +
-          '<span class="val">' + esc(fmt(value, c)) + '</span></td>';
+        if (c.derived) {
+          var C = D.consensus;
+          var mean = rankMode === "sample" ? C.mean_sample_rank : C.mean_rank;
+          var mr = mean ? mean[i] : null;
+          var label = C.n_flag[i] + "/" + C.n_columns;
+          if (mr != null) label += " · " +
+            (rankMode === "sample" ? "s#" : "#") +
+            (Math.round(mr * 10) / 10);
+          var shade = C.n_flag[i] / C.n_columns;
+          var style = "background:rgba(37,99,235," + (0.05 + 0.18 * shade) + ")";
+          return '<td class="score consensus" style="' + style + '" title="' +
+            C.n_flag[i] + ' of ' + C.n_columns + ' methods flag this pair">' +
+            '<span class="agree">' + esc(label) + '</span></td>';
+        }
+        var rank = c.ranks[i];
+        var srank = c.sample_ranks ? c.sample_ranks[i] : null;
+        var value = c.values[i], flag = c.flags[i];
+        var cls = "score" + (flag ? "" : " dim");
+        var body;
+        if (flag) {
+          var gcls = "rank" + (rankMode === "sample" ? " soft" : " strong");
+          var scls = "srank" + (rankMode === "sample" ? " strong" : " soft");
+          body = '<span class="' + gcls + '">#' + rank + '</span>' +
+            (srank == null ? "" : '<span class="' + scls + '">s#' +
+             srank + '</span>') +
+            '<span class="val">' + esc(fmt(value, c)) + '</span>';
+        } else {
+          body = '<span class="val">' + esc(fmt(value, c)) + '</span>';
+        }
+        return '<td class="' + cls + '" style="' + cellStyle(c, rankOf(c, i)) +
+          '" title="' + esc(cellTitle(c, i)) + '">' + body + '</td>';
       }).join("");
       var cls = "gene-row" + (selected === i ? " selected" : "");
-      return '<tr class="' + cls + '" data-i="' + i + '"><td class="gene" ' +
-        'title="' + esc(D.genes[i]) + '">' + esc(D.genes[i]) + '</td>' +
+      return '<tr class="' + cls + '" data-i="' + i + '">' +
+        '<td class="k1" title="' + esc(geneOf(i)) + '">' + esc(geneOf(i)) + '</td>' +
+        '<td class="k2" title="' + esc(sampleOf(i)) + '">' + esc(sampleOf(i)) + '</td>' +
         cells + '</tr>';
     }).join("");
     document.getElementById("tbody").innerHTML = html;
-    var status = "showing " + shown.length + " of " + idx.length + " matching genes";
-    if (idx.length !== D.genes.length)
-      status += " (" + D.genes.length + " total)";
+    var status = "showing " + shown.length + " of " + idx.length +
+      " matching events";
+    if (idx.length !== D.events.length)
+      status += " (" + D.events.length + " total)";
     if (query) status += ' · filter: "' + query + '"';
     document.getElementById("status").textContent = status;
     if (selected != null) showDetail(selected);
@@ -668,21 +967,32 @@ tr.gene-row.selected td { box-shadow: inset 0 1px 0 var(--accent),
   function render() { renderHeader(); renderBody(); }
   function showDetail(i) {
     selected = i;
-    var cols = visibleCols();
-    var rows = cols.map(function (c) {
-      var rank = c.ranks[i], value = c.values[i];
+    var C = D.consensus;
+    var rows = visibleCols().map(function (c) {
+      if (c.derived) {
+        var smr = C.mean_sample_rank ? C.mean_sample_rank[i] : null;
+        return "<tr><td>all</td><td>CONSENSUS</td><td>agreement</td><td>" +
+          (C.mean_rank[i] == null ? "—" :
+           "#" + (Math.round(C.mean_rank[i] * 10) / 10)) + "</td><td>" +
+          (smr == null ? "—" : "s#" + (Math.round(smr * 10) / 10)) +
+          "</td><td>—</td><td>" +
+          esc(C.n_flag[i] + "/" + C.n_columns) + "</td></tr>";
+      }
+      var flag = c.flags[i];
       return "<tr><td>" + esc(c.run) + "</td><td>" + esc(c.method_label) +
         "</td><td>" + esc(c.metric) + "</td><td>" +
-        (rank == null ? "—" : "#" + rank) + "</td><td>" +
-        esc(fmt(value, c)) + "</td><td>" +
-        esc(c.samples[i] == null ? "—" : c.samples[i]) + "</td><td>" +
-        (c.n_sig[i] == null ? "—" : c.n_sig[i]) + "</td></tr>";
+        (c.ranks[i] == null ? "—" : "#" + c.ranks[i]) + "</td><td>" +
+        (c.sample_ranks && c.sample_ranks[i] != null
+          ? "s#" + c.sample_ranks[i] : "—") + "</td><td>" +
+        esc(fmt(c.values[i], c)) + "</td><td>" +
+        (flag ? "yes" : "no") + "</td></tr>";
     }).join("");
     var box = document.getElementById("detail");
     box.innerHTML = '<button class="close" id="close-detail">Close</button>' +
-      "<h2>" + esc(D.genes[i]) + "</h2><table><thead><tr>" +
-      "<th>run</th><th>method</th><th>metric</th><th>rank</th>" +
-      "<th>best score</th><th>best sample</th><th>significant</th>" +
+      "<h2>" + esc(geneOf(i)) + " · " + esc(sampleOf(i)) +
+      "</h2><table><thead><tr>" +
+      "<th>run</th><th>method</th><th>metric</th><th>global rank</th>" +
+      "<th>within-sample rank</th><th>score</th><th>significant</th>" +
       "</tr></thead><tbody>" + rows + "</tbody></table>";
     box.hidden = false;
     document.getElementById("close-detail").onclick = function () {
@@ -719,25 +1029,43 @@ tr.gene-row.selected td { box-shadow: inset 0 1px 0 var(--accent),
     var list = document.getElementById("files");
     list.innerHTML = D.files.map(function (f) {
       return "<li><b>" + esc(f.label) + "</b> · " + esc(f.method) +
-        " (" + esc(f.metric) + ", " + f.genes + " genes × " +
+        " (" + esc(f.metric) + ", " + f.events + " significant events · " +
         f.samples + " samples) — <code>" + esc(f.path) + "</code></li>";
     }).join("");
   }
   function exportCsv() {
     var cols = visibleCols();
-    var header = ["gene"];
+    var header = ["gene", "sample"];
     cols.forEach(function (c) {
-      header.push(c.run + " | " + c.method_label + " | " + c.metric + " | rank");
-      header.push(c.run + " | " + c.method_label + " | " + c.metric + " | score");
-      header.push(c.run + " | " + c.method_label + " | " + c.metric + " | sample");
+      var base = c.run + " | " + c.method_label + " | " + c.metric;
+      if (c.derived) {
+        header.push(base + " | n_methods");
+        header.push(base + " | mean_rank");
+        header.push(base + " | mean_sample_rank");
+        return;
+      }
+      header.push(base + " | score");
+      header.push(base + " | rank");
+      header.push(base + " | sample_rank");
+      header.push(base + " | significant");
     });
     var lines = [header.map(csvCell).join(",")];
     sortIndices().forEach(function (i) {
-      var row = [D.genes[i]];
+      var C = D.consensus;
+      var row = [geneOf(i), sampleOf(i)];
       cols.forEach(function (c) {
-        row.push(c.ranks[i] == null ? "" : c.ranks[i]);
+        if (c.derived) {
+          row.push(C.n_flag[i]);
+          row.push(C.mean_rank[i] == null ? "" : C.mean_rank[i]);
+          row.push(C.mean_sample_rank && C.mean_sample_rank[i] != null
+                   ? C.mean_sample_rank[i] : "");
+          return;
+        }
         row.push(c.values[i] == null ? "" : c.values[i]);
-        row.push(c.samples[i] == null ? "" : c.samples[i]);
+        row.push(c.ranks[i] == null ? "" : c.ranks[i]);
+        row.push(c.sample_ranks && c.sample_ranks[i] != null
+                 ? c.sample_ranks[i] : "");
+        row.push(c.flags[i] ? "yes" : "no");
       });
       lines.push(row.map(csvCell).join(","));
     });
@@ -754,7 +1082,7 @@ tr.gene-row.selected td { box-shadow: inset 0 1px 0 var(--accent),
   }
 
   document.getElementById("subtitle").textContent =
-    D.meta.n_genes.toLocaleString() + " genes · " +
+    D.meta.n_events.toLocaleString() + " significant events · " +
     D.meta.n_columns + " columns · " + D.meta.n_files + " result files";
   // `--top` may be any integer; add a matching option when it is not one of
   // the preset choices so the selector never renders blank.
@@ -766,7 +1094,7 @@ tr.gene-row.selected td { box-shadow: inset 0 1px 0 var(--accent),
     if (!exists) {
       var opt = document.createElement("option");
       opt.value = String(topN);
-      opt.textContent = topN > 0 ? ("top " + topN) : "all genes";
+      opt.textContent = topN > 0 ? ("top " + topN + " events") : "all events";
       sel.appendChild(opt);
     }
     sel.value = String(topN);
@@ -794,10 +1122,15 @@ tr.gene-row.selected td { box-shadow: inset 0 1px 0 var(--accent),
     topN = Number(event.target.value);
     renderBody();
   });
+  document.getElementById("rankmode").addEventListener("change", function (event) {
+    rankMode = event.target.value;
+    render();
+  });
   document.getElementById("export").addEventListener("click", exportCsv);
   document.getElementById("reset").addEventListener("click", function () {
     query = ""; document.getElementById("search").value = "";
     topN = D.meta.top; document.getElementById("topsel").value = String(topN);
+    rankMode = "global"; document.getElementById("rankmode").value = rankMode;
     ALL.forEach(function (c) { visible[c.id] = true; });
     initToggles();
     sortCol = D.consensus ? "consensus" : (D.columns.length ? D.columns[0].id : null);
@@ -812,6 +1145,48 @@ tr.gene-row.selected td { box-shadow: inset 0 1px 0 var(--accent),
 </body>
 </html>
 """
+
+
+def _main(argv=None):
+    """Command-line entry point: ``python report.py <dir> -o out.html``."""
+    import argparse
+    ap = argparse.ArgumentParser(
+        description="Build a self-contained HTML report from outsemble results.")
+    ap.add_argument("paths", nargs="+", help="result directories and/or files")
+    ap.add_argument("-o", "--output", help="destination HTML path")
+    ap.add_argument("--title", default=None, help="report title")
+    ap.add_argument("--top", type=int, default=200,
+                    help="initially rendered rows (0 = all)")
+    ap.add_argument("--max-events", type=int, default=0,
+                    help="cap the number of events written (0 = no cap)")
+    ap.add_argument("-T", "--threshold", metavar="KEY=VALUE", action="append",
+                    default=None,
+                    help="per-method significance threshold, e.g. "
+                         "-T outrider=0.01 -T axo=-3 (repeatable)")
+    args = ap.parse_args(argv)
+
+    thresholds = {}
+    for item in (args.threshold or []):
+        if "=" not in item:
+            ap.error("--threshold expects KEY=VALUE, got %r" % (item,))
+        key, value = item.split("=", 1)
+        thresholds[key.strip()] = value.strip()
+
+    out = args.output
+    if not out:
+        first = str(args.paths[0]).rstrip("/")
+        out = (first if os.path.isfile(first)
+               else os.path.join(first, "report.html"))
+    info = build_report(args.paths, out, title=args.title or "outsemble report",
+                        top=args.top, max_events=args.max_events,
+                        thresholds=thresholds or None)
+    print("report: %(output)s (%(genes)d genes, %(columns)d columns, "
+          "%(files)d files)" % info)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
 
 
 __all__ = ["build_report", "discover_results"]

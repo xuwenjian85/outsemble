@@ -9,7 +9,7 @@ Pick a method explicitly:
 or call ``run_pipeline(..., method="outrider" | "outsingle" | "axo")``.
 The command line entry point is ``outsemble``.
 """
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .axo import axo_scores
 from .config import load_config

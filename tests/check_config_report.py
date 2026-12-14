@@ -210,28 +210,58 @@ def check_report():
             "outrider", "outsingle", "axo", "axo"]
         assert payload["consensus"] is not None
 
+        # One row per significant (sample, gene) pair, in discovery order:
+        # (geneA,s1) from OUTRIDER, (geneC,s1) from OUTSINGLE, then the two
+        # AXO pairs (geneB,s1) and (geneB,s2).
+        assert payload["genes"] == ["geneA", "geneC", "geneB"]
+        assert payload["samples"] == ["s1", "s2"]
+        assert [(e["g"], e["s"]) for e in payload["events"]] == [
+            (0, 0), (1, 0), (2, 0), (2, 1)]
+        assert payload["meta"]["n_events"] == 4
+
         outrider = cols[0]
         assert outrider["metric"] == "padj"
-        assert outrider["ranks"][:3] == [1, 2, 3], outrider["ranks"]
-        assert outrider["values"][0] == 0.01
-        assert outrider["samples"][0] == "s1"
-        assert outrider["n_sig"][0] == 1
-        assert outrider["n_sig"][1] == 0
+        assert outrider["values"] == [0.01, 0.9, 0.2, 0.9]
+        assert outrider["ranks"] == [1.0, None, None, None]
+        assert outrider["flags"] == [True, False, False, False]
         outsingle = cols[1]
-        assert outsingle["ranks"][:3] == [3, 2, 1]
+        assert outsingle["values"] == [0.5, 0.001, 0.02, 0.8]
+        assert outsingle["ranks"] == [None, 1.0, None, None]
         axo_a = cols[2]
-        assert axo_a["ranks"][:3] == [1, 2, 3]
+        assert axo_a["values"] == [-10.0, -1.0, -5.0, -2.0]
+        assert axo_a["ranks"] == [1.0, None, 2.0, 3.0]
+        assert axo_a["sample_ranks"] == [1.0, None, 2.0, 1.0]
         axo_b = cols[3]
-        assert axo_b["ranks"][:3] == [2, 1, None]
-        assert axo_b["n_sig"][:3] == [1, 2, None]
-        print("[report] rankings, best samples, significance counts, gene union")
+        assert axo_b["values"] == [-2.0, None, -20.0, -3.0]
+        assert axo_b["ranks"] == [3.0, None, 1.0, 2.0]
+        # runB lacks geneC, so its cell at the OUTSINGLE event stays empty.
+        assert axo_b["values"][1] is None
+        consensus = payload["consensus"]
+        assert consensus["n_flag"] == [3, 1, 2, 2]
+        assert np.allclose(consensus["mean_rank"], [5.0 / 3, 1.0, 1.5, 2.5])
+        print("[report] event rows, ranks, flags, gene union, consensus")
 
         assert "runA" in text and "OUTRIDER" in text and "consensus" in text
         assert "synthetic" in text
-        # No reported row may be truncated by top=2; data still holds all genes.
+        # top=2 only limits the initial render; the payload keeps every event.
         assert payload["meta"]["top"] == 2
+        assert payload["meta"]["n_events"] == 4
         assert len(payload["genes"]) == 3
         print("[report] self-contained HTML contains labels and full data")
+
+        # A run with no significant cell still writes a report (with columns)
+        # instead of failing the analysis that asked for --html.
+        empty_dir = os.path.join(tmp, "empty")
+        os.makedirs(empty_dir)
+        write_matrix(os.path.join(empty_dir, "clean_outsingle_p.tsv"),
+                     genes, samples, [[0.5, 0.5], [0.5, 0.5], [0.5, 0.5]])
+        empty_out = os.path.join(tmp, "empty.html")
+        empty_info = build_report([empty_dir], empty_out)
+        assert empty_info["events"] == 0 and empty_info["columns"] == 1
+        empty_payload, _ = read_payload(empty_out)
+        assert empty_payload["meta"]["n_events"] == 0
+        assert [c["method"] for c in empty_payload["columns"]] == ["outsingle"]
+        print("[report] empty report still lists columns")
 
         try:
             build_report([os.path.join(tmp, "nope")], out)

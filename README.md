@@ -58,7 +58,7 @@ needed on the target machine:
 
 ```bash
 pip install outsemble                                   # from PyPI
-pip install /path/to/outsemble-0.2.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+pip install /path/to/outsemble-0.3.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
 ```
 
 Runtime requirements: Python ≥ 3.10, `numpy`, `scipy`, `pandas`, `pyyaml`.
@@ -106,7 +106,7 @@ Options:
 --top N           show the N most outlying AXO cells (default: 5, 0=off)
 --html            write an interactive report after the run
 --html-output F   report path (default: <outdir>/<prefix>_report.html)
---report-top N    genes initially rendered in the report (default: 200)
+--report-top N    event rows initially rendered in the report (default: 200)
 --prefix          output basename (default: input basename)
 --quiet           less logging
 ```
@@ -189,14 +189,20 @@ outsemble report results/ -o results/report.html --top 200
 ```
 
 For every run it uses the primary ranking file: OUTRIDER `padj`, OUTSINGLE
-`p`, AXO score. Each run/method becomes a column next to the gene id; the cell
-shows the best gene-level score and its rank (rank 1 = strongest outlier).
-Padj/p use the most significant sample, AXO the most negative sample. A
-`consensus` column at the right shows the mean available rank. Ties share an
-average rank. The page supports gene search, sorting by any column, column
-visibility, top-N display, row details (best sample, significant-sample count,
-source file) and CSV export. Different gene sets are combined by union; cells
-for a gene absent from one run stay empty.
+`p`, AXO score. The table is **event based**: each row is one
+`(sample, gene)` pair that at least one method calls significant, and each
+run/method is a column. Every column contributes its score for the same pair,
+with rank 1 = strongest outlier, so a row can be read across methods. The
+`consensus` column counts how many methods flag the pair and shows their mean
+rank. Ties share an average rank. A pair missing from a run stays empty.
+The page supports text search, sorting by any column, column visibility,
+top-N display, row details and CSV export. Use `--max-events N` to cap the
+rows written, or override a significance threshold per method:
+
+```bash
+outsemble report results/ -o results/report.html \
+    -T outrider=0.01 -T outsingle=0.005 -T axo=-3
+```
 
 If you run the same input with several parameter settings into one `outdir`
 (e.g. the `runs:` example above), `outsemble report results/` compares them side
