@@ -43,7 +43,10 @@ ext = Pybind11Extension(
     libraries=["openblas"],
     library_dirs=[os.path.join(ENV, "lib")],
     extra_compile_args=["-O2", "-fopenmp", "-std=c++14", "-fPIC", "-w"],
-    extra_link_args=["-fopenmp"],
+    # Link the C++ runtime statically so the wheel only needs the old
+    # GLIBCXX symbols allowed by manylinux2014 (this is how the previous
+    # 0.2.0 wheels were built).
+    extra_link_args=["-fopenmp", "-static-libstdc++", "-static-libgcc"],
     runtime_library_dirs=[os.path.join(ENV, "lib")],
 )
 
