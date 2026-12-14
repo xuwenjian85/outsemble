@@ -1,0 +1,19 @@
+outsemble
+Copyright (C) 2026
+
+outsemble is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 2 of the License, or (at your option) any later
+version.
+
+This package combines original code (formerly pyaxolotl, MIT) with the
+OUTRIDER C++/pybind11 core formerly distributed as outrider_lite
+(GPL-2.0-or-later).  The combined work is distributed under
+GPL-2.0-or-later; see LICENSE.
+
+Vendored / derived components (see outsemble/_outrider/NOTICE):
+  * OUTRIDER_fast kernels (Breuer et al., GPL-2.0-or-later)
+  * L-BFGS-B (Zhu, Byrd, Nocedal, Morales; R adaptation, GPL-2.0-or-later)
+  * Brent minimization (R Foundation, GPL-2.0-or-later)
+  * LINPACK dpofa/dtrsl C ports (public domain originals, R modifications
+    GPL-2.0-or-later)

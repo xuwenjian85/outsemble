@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=64", "wheel", "pybind11>=2.10"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "outsemble"
+version = "0.2.0"
+description = "OUTRIDER + OUTSINGLE + AXO in one Python package (no R runtime)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "GPL-2.0-or-later"}
+dependencies = [
+    "numpy",
+    "scipy",
+    "pandas",
+    "pyyaml",
+]
+
+[project.scripts]
+outsemble = "outsemble.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["outsemble*"]
+
+[tool.setuptools.package-data]
+"outsemble._outrider" = ["LICENSE", "NOTICE"]
+
+[tool.setuptools]
+include-package-data = true

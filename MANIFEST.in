@@ -1,0 +1,6 @@
+recursive-include outsemble/_outrider/src *
+include outsemble/_outrider/LICENSE
+include outsemble/_outrider/NOTICE
+include LICENSE
+include NOTICE
+include README.md
