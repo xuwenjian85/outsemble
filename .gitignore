@@ -12,3 +12,4 @@ archive/
 tests/test_output/
 .release-venv/
 .release/
+notes/
